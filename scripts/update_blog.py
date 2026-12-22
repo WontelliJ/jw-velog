@@ -2,7 +2,13 @@ import calendar
 import feedparser
 import git
 import os
+import random
 import re
+import sys
+import time
+import urllib.error
+import urllib.request
+import xml.sax
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -14,22 +20,87 @@ rss_url = 'https://api.velog.io/rss/@wontellij'
 # 깃허브 레포지토리 경로
 repo_path = '.'
 
-# 'velog-posts' 폴더 경로
-posts_dir = os.path.join(repo_path, 'velog-posts')
+# RSS 요청 설정: 일시 오류(429/5xx, 네트워크 오류)만 지수 백오프로 재시도한다.
+REQUEST_TIMEOUT = 20          # 초, 요청 1회당
+MAX_ATTEMPTS = 5              # 최초 1회 + 재시도 4회
+BACKOFF_BASE = 2              # 2, 4, 8, 16초 (+ 0~1초 지터)
+MAX_RETRY_AFTER = 60          # 429 Retry-After 상한(초)
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+USER_AGENT = 'jw-velog-sync/1.0 (+https://github.com/WontelliJ/jw-velog)'
 
-# 'velog-posts' 폴더가 없다면 생성
-if not os.path.exists(posts_dir):
-    os.makedirs(posts_dir)
 
-# 레포지토리 로드
-repo = git.Repo(repo_path)
+class FeedError(RuntimeError):
+    """RSS를 받지 못했거나 믿을 수 없는 응답. 이 오류가 나면 파일·커밋·push를 하지 않는다."""
 
-# RSS 피드 파싱
-feed = feedparser.parse(rss_url)
-if getattr(feed, 'status', 200) >= 400:
-    raise RuntimeError(f"Velog RSS request failed with HTTP {feed.status}")
-if not feed.entries:
-    raise RuntimeError("Velog RSS returned no entries. Check the feed before retrying.")
+
+def log(message):
+    print(f'[update_blog] {message}', flush=True)
+
+
+def fetch_feed_bytes(url, *, attempts=MAX_ATTEMPTS, timeout=REQUEST_TIMEOUT,
+                     sleep=time.sleep, urlopen=urllib.request.urlopen):
+    """RSS 원문(bytes)을 받아 온다. 일시 오류는 재시도하고, 끝까지 실패하면 FeedError."""
+    request = urllib.request.Request(url, headers={
+        'User-Agent': USER_AGENT,
+        'Accept': 'application/rss+xml, application/xml;q=0.9, text/xml;q=0.8',
+    })
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        retry_after = None
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                status = getattr(response, 'status', 200)
+                body = response.read()
+            if status == 200:
+                if attempt > 1:
+                    log(f'RSS fetched on attempt {attempt}/{attempts}')
+                return body
+            last_error = f'HTTP {status}'
+            if status not in RETRYABLE_STATUS:
+                break
+        except urllib.error.HTTPError as error:
+            last_error = f'HTTP {error.code}'
+            if error.code not in RETRYABLE_STATUS:
+                break
+            header = error.headers.get('Retry-After') if error.headers else None
+            if header and header.strip().isdigit():
+                retry_after = min(int(header.strip()), MAX_RETRY_AFTER)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
+            last_error = f'{type(error).__name__}: {getattr(error, "reason", error)}'
+
+        if attempt < attempts:
+            delay = retry_after if retry_after is not None else BACKOFF_BASE ** attempt + random.uniform(0, 1)
+            log(f'RSS attempt {attempt}/{attempts} failed ({last_error}); retrying in {delay:.1f}s')
+            sleep(delay)
+
+    raise FeedError(f'Velog RSS request failed after {attempt} attempt(s): {last_error} ({url})')
+
+
+def parse_and_validate(body):
+    """받은 원문이 온전한 RSS인지 확인하고 글 목록을 돌려준다.
+
+    - XML이 깨졌거나 RSS/Atom이 아니면(HTML 오류 페이지 등) FeedError.
+    - 형식은 정상인데 글이 0개면 빈 목록(정상 빈 피드). 기존 파일은 지우지 않으므로 안전하다.
+    - 글 하나라도 제목·본문이 비어 있으면 불완전한 응답으로 보고 전체를 거부한다.
+    """
+    feed = feedparser.parse(body)
+    # XML 구문 오류(잘린 응답 등)만 실패로 본다. 인코딩·네임스페이스 같은 무해한 bozo 경고는
+    # 정상 피드에서도 날 수 있으므로 아래 형식 검사에 맡긴다.
+    if feed.bozo and isinstance(feed.get('bozo_exception'), xml.sax.SAXException):
+        raise FeedError(f'Velog RSS is malformed: {feed.get("bozo_exception")!r}')
+    if not feed.get('version'):
+        raise FeedError('Velog RSS response is not an RSS/Atom document')
+    if 'title' not in feed.feed:
+        raise FeedError('Velog RSS has no channel title; response looks incomplete')
+
+    for index, entry in enumerate(feed.entries):
+        title = (entry.get('title') or '').strip()
+        description = entry.get('description') or ''
+        if not title or not description.strip():
+            raise FeedError(f'Velog RSS entry #{index + 1} is missing a title or body; refusing partial update')
+        if not re.sub(r'[\\/:*?"<>|]', '', title).strip():
+            raise FeedError(f'Velog RSS entry #{index + 1} title has no usable file name: {title!r}')
+    return feed.entries
 
 
 def get_published_kst(entry):
@@ -44,38 +115,72 @@ def get_published_kst(entry):
     utc_dt = datetime.fromtimestamp(calendar.timegm(struct_time), tz=timezone.utc)
     return utc_dt.astimezone(KST).isoformat()
 
-# 각 글을 파일로 저장하고 커밋
-for entry in feed.entries:
-    # 파일 이름에서 유효하지 않은 문자 제거 (Windows에서 클론 시 깨지지 않도록
-    # Windows 파일명 금지 문자 \ / : * ? " < > | 를 전부 제거)
-    file_name = re.sub(r'[\\/:*?"<>|]', '', entry.title).strip()
-    file_name += '.md'
-    file_path = os.path.join(posts_dir, file_name)
 
-    # 새 글이면 생성, 이미 있는 글이면 내용이 바뀐 경우에만 갱신
-    is_new = not os.path.exists(file_path)
+def sync_posts(entries, repo, posts_dir):
+    """검증된 글 목록을 파일로 저장하고 커밋한다. 만든 커밋 수를 돌려준다."""
+    # 'velog-posts' 폴더가 없다면 생성
+    if not os.path.exists(posts_dir):
+        os.makedirs(posts_dir)
 
-    existing_content = None
-    if not is_new:
-        with open(file_path, 'r', encoding='utf-8') as file:
-            existing_content = file.read()
+    commits = 0
+    # 각 글을 파일로 저장하고 커밋
+    for entry in entries:
+        # 파일 이름에서 유효하지 않은 문자 제거 (Windows에서 클론 시 깨지지 않도록
+        # Windows 파일명 금지 문자 \ / : * ? " < > | 를 전부 제거)
+        file_name = re.sub(r'[\\/:*?"<>|]', '', entry.title).strip()
+        file_name += '.md'
+        file_path = os.path.join(posts_dir, file_name)
 
-    if is_new or existing_content != entry.description:
-        with open(file_path, 'w', encoding='utf-8') as file:
-            file.write(entry.description)  # 글 내용을 파일에 작성
+        # 새 글이면 생성, 이미 있는 글이면 내용이 바뀐 경우에만 갱신
+        is_new = not os.path.exists(file_path)
 
-        # 깃허브 커밋
-        repo.git.add(file_path)
-        # 새 글이면 실제 발행 시각으로, 기존 글 수정이면 지금 감지한 시각 그대로 커밋한다.
-        # (벨로그 RSS의 pubDate는 수정해도 최초 발행 시각에서 안 바뀌기 때문에,
-        #  수정 글에 pubDate를 쓰면 오히려 엉뚱한 날짜로 잔디가 찍힌다.)
-        commit_message = f'Add post: {entry.title}' if is_new else f'Update post: {entry.title}'
-        commit_date = get_published_kst(entry) if is_new else None
-        if commit_date:
-            with repo.git.custom_environment(GIT_AUTHOR_DATE=commit_date, GIT_COMMITTER_DATE=commit_date):
+        existing_content = None
+        if not is_new:
+            with open(file_path, 'r', encoding='utf-8') as file:
+                existing_content = file.read()
+
+        if is_new or existing_content != entry.description:
+            with open(file_path, 'w', encoding='utf-8') as file:
+                file.write(entry.description)  # 글 내용을 파일에 작성
+
+            # 깃허브 커밋
+            repo.git.add(file_path)
+            # 새 글이면 실제 발행 시각으로, 기존 글 수정이면 지금 감지한 시각 그대로 커밋한다.
+            # (벨로그 RSS의 pubDate는 수정해도 최초 발행 시각에서 안 바뀌기 때문에,
+            #  수정 글에 pubDate를 쓰면 오히려 엉뚱한 날짜로 잔디가 찍힌다.)
+            commit_message = f'Add post: {entry.title}' if is_new else f'Update post: {entry.title}'
+            commit_date = get_published_kst(entry) if is_new else None
+            if commit_date:
+                with repo.git.custom_environment(GIT_AUTHOR_DATE=commit_date, GIT_COMMITTER_DATE=commit_date):
+                    repo.git.commit('-m', commit_message)
+            else:
                 repo.git.commit('-m', commit_message)
-        else:
-            repo.git.commit('-m', commit_message)
+            commits += 1
+    return commits
 
-# 변경 사항을 깃허브에 푸시
-repo.git.push()
+
+def main(fetch=fetch_feed_bytes, repo_dir=repo_path):
+    # 1) 수집·검증을 먼저 끝낸다. 실패하면 파일·커밋·push 없이 실패 코드로 끝낸다.
+    try:
+        entries = parse_and_validate(fetch(rss_url))
+    except FeedError as error:
+        log(f'ERROR: {error}')
+        log('No files were changed and nothing was pushed.')
+        return 1
+
+    if not entries:
+        log('Velog RSS is a valid feed with no entries; nothing to update.')
+        return 0
+
+    # 2) 검증된 글만 파일로 반영하고 커밋한 뒤 push
+    repo = git.Repo(repo_dir)
+    commits = sync_posts(entries, repo, os.path.join(repo_dir, 'velog-posts'))
+    log(f'{len(entries)} entries checked, {commits} commit(s) created.')
+
+    # 변경 사항을 깃허브에 푸시
+    repo.git.push()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
