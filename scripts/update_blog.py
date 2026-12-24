@@ -177,17 +177,31 @@ def sync_posts(entries, repo, posts_dir):
     return commits
 
 
-def write_job_summary(markdown):
-    """GitHub Actions Job Summary에 추가한다. Actions 밖(로컬 실행)에서는 아무것도 하지 않는다."""
+# 실행 결과 상태. Job Summary 제목과 첫 줄에 그대로 찍어 Actions 화면에서 구분되게 한다.
+UPDATED = 'UPDATED'          # 새 글 추가·수정으로 실제 커밋이 생겨 push함
+NO_CHANGES = 'NO_CHANGES'    # RSS 수집·검증은 정상, 바뀐 글이 없어 커밋·push 없음
+SKIPPED = 'SKIPPED'          # 재시도 후에도 HTTP 503(외부 장애): 저장소를 건드리지 않음
+FAILED = 'FAILED'            # 그 밖의 오류: 실행을 실패로 끝냄
+
+STATUS_HEADINGS = {
+    UPDATED: '✅ Velog sync: UPDATED',
+    NO_CHANGES: '➖ Velog sync: NO_CHANGES',
+    SKIPPED: '⚠️ Velog sync: SKIPPED',
+    FAILED: '❌ Velog sync: FAILED',
+}
+
+
+def write_job_summary(status, body):
+    """GitHub Actions Job Summary에 상태를 남긴다. Actions 밖(로컬 실행)에서는 아무것도 하지 않는다."""
     path = os.environ.get('GITHUB_STEP_SUMMARY')
     if not path:
         return
     with open(path, 'a', encoding='utf-8') as file:
-        file.write(markdown.rstrip() + '\n')
+        file.write(f'## {STATUS_HEADINGS[status]}\n\n**Status:** `{status}`\n\n{body.rstrip()}\n')
 
 
 def main(fetch=fetch_feed_bytes, repo_dir=repo_path):
-    # 1) 수집·검증을 먼저 끝낸다. 실패하면 파일·커밋·push 없이 실패 코드로 끝낸다.
+    # 1) 수집·검증을 먼저 끝낸다. 실패하면 파일·커밋·push 없이 끝낸다.
     try:
         entries = parse_and_validate(fetch(rss_url))
     except FeedUnavailable as error:
@@ -195,35 +209,41 @@ def main(fetch=fetch_feed_bytes, repo_dir=repo_path):
         print(f'::warning title=Velog sync SKIPPED::{SKIP_WARNING}', flush=True)
         log(f'SKIPPED: {error}')
         log('No files were changed and nothing was pushed.')
-        write_job_summary(
-            '## ⚠️ Velog sync: SKIPPED\n\n'
+        write_job_summary(SKIPPED,
             f'**{SKIP_WARNING}**\n\n'
             '이번 실행은 정상 업데이트가 아닙니다. Velog RSS가 재시도 후에도 HTTP 503(외부 서비스 장애)이라 '
             '수집을 건너뛰었습니다. 파일·커밋·push는 하지 않았고, 다음 예약 실행에서 다시 시도합니다.\n\n'
-            f'- 상세: `{error}`\n'
-        )
+            f'- 상세: `{error}`')
         return 0
     except FeedError as error:
         log(f'ERROR: {error}')
         log('No files were changed and nothing was pushed.')
+        write_job_summary(FAILED, f'RSS 수집·검증 실패. 파일·커밋·push는 하지 않았습니다.\n\n- 상세: `{error}`')
         return 1
 
     if not entries:
         log('Velog RSS is a valid feed with no entries; nothing to update.')
-        write_job_summary('## ✅ Velog sync: UPDATED\n\nRSS 수집 성공. 피드에 글이 없어 변경 없음.\n')
+        write_job_summary(NO_CHANGES, 'RSS 수집·검증 정상. 피드에 글이 없어 커밋·push 없음.')
         return 0
 
-    # 2) 검증된 글만 파일로 반영하고 커밋한 뒤 push
-    repo = git.Repo(repo_dir)
-    commits = sync_posts(entries, repo, os.path.join(repo_dir, 'velog-posts'))
-    log(f'{len(entries)} entries checked, {commits} commit(s) created.')
+    # 2) 검증된 글만 파일로 반영하고, 실제 커밋이 생긴 경우에만 push
+    try:
+        repo = git.Repo(repo_dir)
+        commits = sync_posts(entries, repo, os.path.join(repo_dir, 'velog-posts'))
+        log(f'{len(entries)} entries checked, {commits} commit(s) created.')
+        if commits:
+            repo.git.push()
+    except Exception as error:
+        log(f'ERROR: {type(error).__name__}: {error}')
+        write_job_summary(FAILED, f'파일 반영·커밋·push 중 오류.\n\n- 상세: `{type(error).__name__}`')
+        raise
 
-    # 변경 사항을 깃허브에 푸시
-    repo.git.push()
-    write_job_summary(
-        '## ✅ Velog sync: UPDATED\n\n'
-        f'RSS 수집 성공. 글 {len(entries)}개 확인, 새 커밋 {commits}개, push 완료.\n'
-    )
+    if not commits:
+        log('No post changed; nothing committed or pushed.')
+        write_job_summary(NO_CHANGES, f'RSS 수집·검증 정상. 글 {len(entries)}개 확인, 바뀐 글이 없어 커밋·push 없음.')
+        return 0
+
+    write_job_summary(UPDATED, f'RSS 수집·검증 정상. 글 {len(entries)}개 확인, 새 커밋 {commits}개, push 완료.')
     return 0
 
 
