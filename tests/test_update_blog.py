@@ -1,11 +1,14 @@
 """update_blog.py 회귀 테스트. 실행: python -m unittest discover -s tests -v (저장소 루트에서)"""
 import io
 import os
+import re
 import subprocess
 import sys
+import contextlib
 import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
 import update_blog  # noqa: E402
@@ -45,6 +48,11 @@ def http_error(code, retry_after=None):
     return urllib.error.HTTPError('https://api.velog.io/rss/@wontellij', code, 'err', headers, io.BytesIO(HTML_503))
 
 
+def statuses(summary):
+    """Job Summary에 찍힌 상태 목록. 한 실행은 정확히 한 상태만 남겨야 한다."""
+    return re.findall(r'\*\*Status:\*\* `([A-Z_]+)`', summary)
+
+
 def git(cwd, *args):
     return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True,
                           text=True, encoding='utf-8').stdout.strip()
@@ -69,6 +77,26 @@ class FetchRetryTest(unittest.TestCase):
             update_blog.fetch_feed_bytes(update_blog.rss_url, sleep=sleeps.append, urlopen=urlopen)
         self.assertEqual(len(urlopen.calls), 5)
         self.assertEqual([int(s) for s in sleeps], [2, 4, 8, 16])
+
+    def test_persistent_503_is_classified_unavailable(self):
+        urlopen = fake_urlopen([http_error(503)])
+        with self.assertRaises(update_blog.FeedUnavailable):
+            update_blog.fetch_feed_bytes(update_blog.rss_url, sleep=lambda s: None, urlopen=urlopen)
+        self.assertEqual(len(urlopen.calls), 5)
+
+    def test_other_failures_are_not_unavailable(self):
+        cases = {
+            '404': [http_error(404)],
+            '503 then 404': [http_error(503), http_error(503), http_error(404)],
+            'persistent 502': [http_error(502)],
+            '503 then network error': [http_error(503)] * 4 + [urllib.error.URLError('timed out')],
+        }
+        for name, responses in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(update_blog.FeedError) as caught:
+                    update_blog.fetch_feed_bytes(update_blog.rss_url, sleep=lambda s: None,
+                                                 urlopen=fake_urlopen(responses))
+                self.assertNotIsInstance(caught.exception, update_blog.FeedUnavailable)
 
     def test_404_is_not_retried(self):
         urlopen = fake_urlopen([http_error(404)])
@@ -129,6 +157,67 @@ class SyncTest(unittest.TestCase):
     def run_main(self, fetch):
         return update_blog.main(fetch=fetch, repo_dir=self.work)
 
+    def run_main_in_actions(self, fetch):
+        """GITHUB_STEP_SUMMARY를 임시 파일로 두고 실행해 (종료 코드, stdout, Job Summary)를 돌려준다."""
+        summary = os.path.join(self.tmp.name, 'summary.md')
+        open(summary, 'w', encoding='utf-8').close()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': summary}), contextlib.redirect_stdout(out):
+            code = self.run_main(fetch)
+        with open(summary, encoding='utf-8') as f:
+            return code, out.getvalue(), f.read()
+
+    @staticmethod
+    def http_fetch(responses):
+        """실제 fetch_feed_bytes(재시도 포함)를 가짜 urlopen으로 돌린다."""
+        urlopen = fake_urlopen(responses)
+        fetch = lambda url: update_blog.fetch_feed_bytes(url, sleep=lambda s: None, urlopen=urlopen)
+        fetch.calls = urlopen.calls
+        return fetch
+
+    def test_persistent_503_is_skipped_without_touching_repo(self):
+        fetch = self.http_fetch([http_error(503)])
+        code, out, summary = self.run_main_in_actions(fetch)
+        self.assertEqual(code, 0)  # Actions 실패(=실패 메일)로 끝나지 않는다
+        self.assertEqual(len(fetch.calls), 5)
+        self.assertIn('::warning title=Velog sync SKIPPED::Velog RSS unavailable (HTTP 503) - Update skipped', out)
+        self.assertEqual(statuses(summary), ['SKIPPED'])
+        self.assertIn('Velog RSS unavailable (HTTP 503) - Update skipped', summary)
+        self.assertNotIn('UPDATED', summary)
+        self.assert_untouched()
+
+    def test_404_and_bad_xml_still_fail(self):
+        cases = {
+            '404': self.http_fetch([http_error(404)]),
+            'malformed xml': lambda url: rss(('글', '본문'))[:-40],
+            'html page with 200': lambda url: HTML_503,
+            'entry without body': lambda url: rss(('기존 글', '')),
+        }
+        for name, fetch in cases.items():
+            with self.subTest(name):
+                code, out, summary = self.run_main_in_actions(fetch)
+                self.assertEqual(code, 1)
+                self.assertEqual(statuses(summary), ['FAILED'])
+                self.assertNotIn('SKIPPED', out)
+                self.assert_untouched()
+
+    def test_git_push_error_still_fails(self):
+        git(self.work, 'remote', 'set-url', 'origin', os.path.join(self.tmp.name, 'missing.git'))
+        import git as gitpython
+        with self.assertRaises(gitpython.GitCommandError):
+            self.run_main_in_actions(lambda url: rss(('새 글', '본문')))
+        with open(os.path.join(self.tmp.name, 'summary.md'), encoding='utf-8') as f:
+            self.assertEqual(statuses(f.read()), ['FAILED'])
+
+    def test_normal_update_summary_is_distinct_from_skip(self):
+        code, out, summary = self.run_main_in_actions(lambda url: rss(('새 글', '본문')))
+        self.assertEqual(code, 0)
+        self.assertEqual(statuses(summary), ['UPDATED'])
+        self.assertNotIn('SKIPPED', out + summary)
+        self.assertNotIn('::warning', out)
+        self.assertEqual(git(self.remote, 'rev-parse', 'main'), git(self.work, 'rev-parse', 'HEAD'))
+        self.assertNotEqual(git(self.work, 'rev-parse', 'HEAD'), self.head)
+
     def assert_untouched(self):
         with open(self.existing, encoding='utf-8') as f:
             self.assertEqual(f.read(), '기존 본문')
@@ -167,6 +256,39 @@ class SyncTest(unittest.TestCase):
         head = git(self.work, 'rev-parse', 'HEAD')
         self.assertEqual(self.run_main(lambda url: feed), 0)
         self.assertEqual(git(self.work, 'rev-parse', 'HEAD'), head)
+
+    def test_same_feed_again_is_no_changes_without_commit_or_push(self):
+        feed = lambda url: rss(('기존 글', '수정된 본문'), ('새 글', '새 본문'))
+        code, _, summary = self.run_main_in_actions(feed)
+        self.assertEqual((code, statuses(summary)), (0, ['UPDATED']))
+        head = git(self.work, 'rev-parse', 'HEAD')
+        # 원격을 없는 경로로 바꿔 두면, push를 시도하는 순간 실패한다 → 성공하면 push가 없었다는 뜻
+        git(self.work, 'remote', 'set-url', 'origin', os.path.join(self.tmp.name, 'missing.git'))
+        code, _, summary = self.run_main_in_actions(feed)
+        self.assertEqual((code, statuses(summary)), (0, ['NO_CHANGES']))
+        self.assertEqual(git(self.work, 'rev-parse', 'HEAD'), head)
+        self.assertEqual(git(self.remote, 'rev-parse', 'main'), head)
+        self.assertEqual(git(self.work, 'status', '--porcelain'), '')
+
+    def test_feed_matching_existing_files_is_no_changes(self):
+        git(self.work, 'remote', 'set-url', 'origin', os.path.join(self.tmp.name, 'missing.git'))
+        code, out, summary = self.run_main_in_actions(lambda url: rss(('기존 글', '기존 본문')))
+        self.assertEqual((code, statuses(summary)), (0, ['NO_CHANGES']))
+        self.assertIn('0 commit(s) created', out)
+        self.assertNotIn('::warning', out)
+        self.assert_untouched_except_remote_url()
+
+    def test_valid_empty_feed_is_no_changes(self):
+        code, _, summary = self.run_main_in_actions(lambda url: rss())
+        self.assertEqual((code, statuses(summary)), (0, ['NO_CHANGES']))
+        self.assert_untouched()
+
+    def assert_untouched_except_remote_url(self):
+        with open(self.existing, encoding='utf-8') as f:
+            self.assertEqual(f.read(), '기존 본문')
+        self.assertEqual(git(self.work, 'rev-parse', 'HEAD'), self.head)
+        self.assertEqual(git(self.remote, 'rev-parse', 'main'), self.head)
+        self.assertEqual(git(self.work, 'status', '--porcelain'), '')
 
 
 if __name__ == '__main__':
