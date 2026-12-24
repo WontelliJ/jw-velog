@@ -33,6 +33,17 @@ class FeedError(RuntimeError):
     """RSS를 받지 못했거나 믿을 수 없는 응답. 이 오류가 나면 파일·커밋·push를 하지 않는다."""
 
 
+class FeedUnavailable(FeedError):
+    """재시도를 모두 쓴 뒤에도 RSS가 HTTP 503(외부 서비스 장애)인 경우.
+
+    실행을 실패로 끝내지 않고 SKIPPED로 끝낸다. 404·XML 오류·검증 실패·네트워크 오류·
+    다른 5xx는 여기에 해당하지 않으며 FeedError로 실패 처리된다.
+    """
+
+
+SKIP_WARNING = 'Velog RSS unavailable (HTTP 503) - Update skipped'
+
+
 def log(message):
     print(f'[update_blog] {message}', flush=True)
 
@@ -45,8 +56,10 @@ def fetch_feed_bytes(url, *, attempts=MAX_ATTEMPTS, timeout=REQUEST_TIMEOUT,
         'Accept': 'application/rss+xml, application/xml;q=0.9, text/xml;q=0.8',
     })
     last_error = None
+    last_status = None
     for attempt in range(1, attempts + 1):
         retry_after = None
+        last_status = None
         try:
             with urlopen(request, timeout=timeout) as response:
                 status = getattr(response, 'status', 200)
@@ -56,10 +69,12 @@ def fetch_feed_bytes(url, *, attempts=MAX_ATTEMPTS, timeout=REQUEST_TIMEOUT,
                     log(f'RSS fetched on attempt {attempt}/{attempts}')
                 return body
             last_error = f'HTTP {status}'
+            last_status = status
             if status not in RETRYABLE_STATUS:
                 break
         except urllib.error.HTTPError as error:
             last_error = f'HTTP {error.code}'
+            last_status = error.code
             if error.code not in RETRYABLE_STATUS:
                 break
             header = error.headers.get('Retry-After') if error.headers else None
@@ -73,7 +88,10 @@ def fetch_feed_bytes(url, *, attempts=MAX_ATTEMPTS, timeout=REQUEST_TIMEOUT,
             log(f'RSS attempt {attempt}/{attempts} failed ({last_error}); retrying in {delay:.1f}s')
             sleep(delay)
 
-    raise FeedError(f'Velog RSS request failed after {attempt} attempt(s): {last_error} ({url})')
+    message = f'Velog RSS request failed after {attempt} attempt(s): {last_error} ({url})'
+    if last_status == 503 and attempt == attempts:
+        raise FeedUnavailable(message)
+    raise FeedError(message)
 
 
 def parse_and_validate(body):
@@ -159,10 +177,32 @@ def sync_posts(entries, repo, posts_dir):
     return commits
 
 
+def write_job_summary(markdown):
+    """GitHub Actions Job Summary에 추가한다. Actions 밖(로컬 실행)에서는 아무것도 하지 않는다."""
+    path = os.environ.get('GITHUB_STEP_SUMMARY')
+    if not path:
+        return
+    with open(path, 'a', encoding='utf-8') as file:
+        file.write(markdown.rstrip() + '\n')
+
+
 def main(fetch=fetch_feed_bytes, repo_dir=repo_path):
     # 1) 수집·검증을 먼저 끝낸다. 실패하면 파일·커밋·push 없이 실패 코드로 끝낸다.
     try:
         entries = parse_and_validate(fetch(rss_url))
+    except FeedUnavailable as error:
+        # 외부 장애(503 지속)는 SKIPPED: 저장소를 열기 전에 끝내므로 파일·HEAD·원격이 바뀌지 않는다.
+        print(f'::warning title=Velog sync SKIPPED::{SKIP_WARNING}', flush=True)
+        log(f'SKIPPED: {error}')
+        log('No files were changed and nothing was pushed.')
+        write_job_summary(
+            '## ⚠️ Velog sync: SKIPPED\n\n'
+            f'**{SKIP_WARNING}**\n\n'
+            '이번 실행은 정상 업데이트가 아닙니다. Velog RSS가 재시도 후에도 HTTP 503(외부 서비스 장애)이라 '
+            '수집을 건너뛰었습니다. 파일·커밋·push는 하지 않았고, 다음 예약 실행에서 다시 시도합니다.\n\n'
+            f'- 상세: `{error}`\n'
+        )
+        return 0
     except FeedError as error:
         log(f'ERROR: {error}')
         log('No files were changed and nothing was pushed.')
@@ -170,6 +210,7 @@ def main(fetch=fetch_feed_bytes, repo_dir=repo_path):
 
     if not entries:
         log('Velog RSS is a valid feed with no entries; nothing to update.')
+        write_job_summary('## ✅ Velog sync: UPDATED\n\nRSS 수집 성공. 피드에 글이 없어 변경 없음.\n')
         return 0
 
     # 2) 검증된 글만 파일로 반영하고 커밋한 뒤 push
@@ -179,6 +220,10 @@ def main(fetch=fetch_feed_bytes, repo_dir=repo_path):
 
     # 변경 사항을 깃허브에 푸시
     repo.git.push()
+    write_job_summary(
+        '## ✅ Velog sync: UPDATED\n\n'
+        f'RSS 수집 성공. 글 {len(entries)}개 확인, 새 커밋 {commits}개, push 완료.\n'
+    )
     return 0
 
 
